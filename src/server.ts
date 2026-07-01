@@ -1,11 +1,11 @@
-import express from "express";
+import express, { Request, Response } from "express";
 import { recommend } from "./recommend.js";
 import { customers } from "./data.js";
 
 const app = express();
 app.use(express.json());
 
-app.post("/recommend", (req, res) => {
+app.post("/recommend", (req: Request, res: Response) => {
   const { customerId } = req.body ?? {};
   const customer = customers.find((c) => c.id === customerId);
   if (!customer) {
