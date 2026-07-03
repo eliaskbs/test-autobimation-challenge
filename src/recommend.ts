@@ -2,8 +2,8 @@ import type { Customer, Offer } from "./types.js";
 // Disponibles para tu solución:
 import { products, productById } from "./data.js";
 import { generatePitch } from "./pitch.js";
-import { off } from "process";
-import { compileFunction } from "vm";
+import { ModelGemma } from "./config/model.openai.js";
+
 
 /**
  * TODO (candidato): devolvé hasta 3 ofertas para este distribuidor.
@@ -23,25 +23,58 @@ import { compileFunction } from "vm";
  * Devolvé como máximo 3 ofertas.
  */
 
+const aiModel = new ModelGemma({});
 
 
 
 const COMBO_INICIAL_SKUS = ["coca-225", "quilmes-1l", "lays-clasicas"];
-export function recommend(customer: Customer): Offer[] {
+export async function recommend(customer: Customer): Promise<Offer[]> {
+
+  const offers: Offer[] = [];
+
 
   // Caso: Distribuidor nuevo o inactivo (sin historial)
   if (customer.historial.length === 0) {
-    return COMBO_INICIAL_SKUS.map(sku => {
+    const offerPromise = COMBO_INICIAL_SKUS.map(async sku => {
       const product = productById(sku);
       if (!product) return null;
+
+      const mensaje = await generatePitch(product, customer, "entrada", aiModel);
 
       return {
         product,
         motivo: "entrada",
-        mensaje: generatePitch(product, customer, "entrada")
+        mensaje,
       };
-    }).filter((offer) => offer !== null);
+    })
+
+    const offers = await Promise.all(offerPromise);
+    return offers.filter((offer): offer is Offer => offer !== null);
   }
+
+  if (customer.frecuenciaDias! > 10) {
+    const uniqueSkus = Array.from(
+      new Set(customer.historial.map(item => item.sku))
+    ).slice(-3);
+
+    const offerPromises = uniqueSkus.map(async sku => {
+      const product = productById(sku);
+      if (!product) return null;
+
+      const mensaje = await generatePitch(product, customer, "reposicion", aiModel);
+
+      return {
+        product,
+        motivo: "reposicion",
+        mensaje,
+      };
+    });
+
+    const offersByReposition = await Promise.all(offerPromises);
+    return offersByReposition.filter((offer): offer is Offer => offer !== null);
+  }
+
+
 
   // Caso: Distribuidor que YA compra (tiene historial)
   // 1. Calcular cuál es el producto más llevado (por suma de cajas)
@@ -61,13 +94,14 @@ export function recommend(customer: Customer): Offer[] {
     }
   }
 
-  const offers: Offer[] = [];
 
   if (mostPurchasedSku) {
     const mostPurchasedProduct = productById(mostPurchasedSku);
 
     if (mostPurchasedProduct) {
       const purchasedSkus = new Set(customer.historial.map(p => p.sku));
+
+
 
       if (mostPurchasedProduct.complementos) {
         for (const compFamilia of mostPurchasedProduct.complementos) {
@@ -80,15 +114,17 @@ export function recommend(customer: Customer): Offer[] {
           }
 
           if (complementProduct) {
+
+            const mensaje = await aiModel.generatePitch(complementProduct, customer, "cross-sell");
+
             offers.push({
               product: complementProduct,
               motivo: "cross-sell",
-              mensaje: generatePitch(complementProduct, customer, "cross-sell")
+              mensaje,
             });
           }
         }
       }
-
 
       if (offers.length < 3) {
         const mismaFamiliaProducts = products.filter(
@@ -100,11 +136,14 @@ export function recommend(customer: Customer): Offer[] {
 
           const yaOfertado = offers.some(o => o.product.id === prodFamilia.id);
 
+
+
           if (!yaOfertado) {
+            const mensaje = await aiModel.generatePitch(prodFamilia, customer, "entrada");
             offers.push({
               product: prodFamilia,
               motivo: "cross-sell",
-              mensaje: generatePitch(prodFamilia, customer, "cross-sell")
+              mensaje,
             });
           }
         }
