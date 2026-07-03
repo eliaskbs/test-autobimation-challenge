@@ -1,92 +1,163 @@
-import type { Customer, Offer } from "./types.js";
+import type { Customer, Offer, Product } from "./types.js";
 // Disponibles para tu solución:
 import { products, productById } from "./data.js";
 import { generatePitch } from "./pitch.js";
 import { ModelGemma } from "./config/model.openai.js";
 
-
-/**
- * TODO (candidato): devolvé hasta 3 ofertas para este distribuidor.
- *
- * La lógica debería distinguir dos situaciones:
- *
- *  - Distribuidor que YA compra (tiene historial):
- *      · reposición de lo que reordena seguido,
- *      · cross-sell del portfolio que todavía no lleva (ej: compra Coca pero no Sprite),
- *      · upsell de volumen.
- *
- *  - Distribuidor nuevo o inactivo (historial vacío):
- *      · combo de entrada / bestsellers para que empiece a comprar.
- *
- * Para el mensaje de cada oferta usá generatePitch(product, customer, motivo).
- *
- * Devolvé como máximo 3 ofertas.
- */
-
 const aiModel = new ModelGemma({});
 
+/**
+ * Encuentra dinámicamente el producto de la familia más grande y sus complementos.
+ */
+function getDynamicInitialProducts(): Product[] {
+  const familyCounts: Record<string, number> = {};
 
-
-const COMBO_INICIAL_SKUS = ["coca-225", "quilmes-1l", "lays-clasicas"];
-export async function recommend(customer: Customer): Promise<Offer[]> {
-
-  const offers: Offer[] = [];
-
-
-  // Caso: Distribuidor nuevo o inactivo (sin historial)
-  if (customer.historial.length === 0) {
-    const offerPromise = COMBO_INICIAL_SKUS.map(async sku => {
-      const product = productById(sku);
-      if (!product) return null;
-
-      const mensaje = await generatePitch(product, customer, "entrada", aiModel);
-
-      return {
-        product,
-        motivo: "entrada",
-        mensaje,
-      };
-    })
-
-    const offers = await Promise.all(offerPromise);
-    return offers.filter((offer): offer is Offer => offer !== null);
+  // 1. Contar cuántos productos hay por cada familia
+  for (const prod of products) {
+    if (prod.familia) {
+      familyCounts[prod.familia] = (familyCounts[prod.familia] || 0) + 1;
+    }
   }
 
-  if (customer.frecuenciaDias! > 10) {
-    const uniqueSkus = Array.from(
-      new Set(customer.historial.map(item => item.sku))
-    ).slice(-3);
+  // 2. Encontrar la familia con mayor cantidad de productos
+  let mainFamily: string | null = null;
+  let maxCount = 0;
 
-    const offerPromises = uniqueSkus.map(async sku => {
-      const product = productById(sku);
-      if (!product) return null;
+  for (const familia in familyCounts) {
+    if (familyCounts[familia] > maxCount) {
+      maxCount = familyCounts[familia];
+      mainFamily = familia;
+    }
+  }
 
-      const mensaje = await generatePitch(product, customer, "reposicion", aiModel);
+  const initialProducts: Product[] = [];
+  if (!mainFamily) return products.slice(0, 3); // Guardrail: por si no hay familias
 
-      return {
-        product,
-        motivo: "reposicion",
-        mensaje,
-      };
+  // 3. Tomar el primer producto de esa familia principal
+  const baseProduct = products.find((p) => p.familia === mainFamily);
+  if (baseProduct) {
+    initialProducts.push(baseProduct);
+
+    // 4. Buscar sus complementos dentro del catálogo global
+    if (baseProduct.complementos) {
+      for (const compFamilia of baseProduct.complementos) {
+        if (initialProducts.length >= 3) break;
+
+        const compProduct = products.find((p) => p.familia === compFamilia);
+        if (compProduct) {
+          initialProducts.push(compProduct);
+        }
+      }
+    }
+  }
+
+  // 5. Guardrail final: Si no llegó a 3 productos con los complementos, rellenar con los que queden
+  if (initialProducts.length < 3) {
+    for (const prod of products) {
+      if (initialProducts.length >= 3) break;
+      if (!initialProducts.some((p) => p.id === prod.id)) {
+        initialProducts.push(prod);
+      }
+    }
+  }
+
+  return initialProducts;
+}
+
+export async function recommend(customer: Customer): Promise<Offer[]> {
+  // --- CASO 1: Distribuidor NUEVO o INACTIVO (Historial vacío) ---
+  if (!customer.historial || customer.historial.length === 0) {
+    const startProducts = getDynamicInitialProducts();
+
+    const offerPromises = startProducts.map(async (product) => {
+      const mensaje = await generatePitch(product, customer, "entrada", aiModel);
+      return { product, motivo: "entrada", mensaje };
     });
 
-    const offersByReposition = await Promise.all(offerPromises);
-    return offersByReposition.filter((offer): offer is Offer => offer !== null);
+    const offers = await Promise.all(offerPromises);
+    return offers.filter((o): o is Offer => o !== null);
   }
 
+  // --- CASO 2: Distribuidor ACTIVO (Con historial) ---
+  const offers: Offer[] = [];
+  const purchasedSkus = new Set(customer.historial.map((h) => h.sku));
 
+  // REPOSICIÓN / UPSELL: Conseguimos el producto más comprado históricamente
+  const favoriteProduct = getMostPurchasedProduct(customer);
 
-  // Caso: Distribuidor que YA compra (tiene historial)
-  // 1. Calcular cuál es el producto más llevado (por suma de cajas)
+  if (favoriteProduct) {
+    // A. UPSELL de volumen
+    const upsellMensaje = await generatePitch(favoriteProduct, customer, "upsell", aiModel);
+    offers.push({
+      product: favoriteProduct,
+      motivo: "upsell",
+      mensaje: upsellMensaje,
+    });
+
+    // B. CROSS-SELL: Complementos directos que todavía NO compre
+    if (favoriteProduct.complementos) {
+      for (const compFamilia of favoriteProduct.complementos) {
+        if (offers.length >= 3) break;
+
+        const crossProduct = products.find(
+          (p) => p.familia === compFamilia && !purchasedSkus.has(p.id)
+        );
+
+        if (crossProduct) {
+          const mensaje = await generatePitch(crossProduct, customer, "cross-sell", aiModel);
+          offers.push({ product: crossProduct, motivo: "cross-sell", mensaje });
+        }
+      }
+    }
+  }
+
+  // C. REPOSICIÓN GENERAL: Si aún queda lugar, sugerimos reponer lo último que compró
+  if (offers.length < 3) {
+    const recentSkus = Array.from(purchasedSkus).slice(-3);
+
+    for (const sku of recentSkus) {
+      if (offers.length >= 3) break;
+      if (offers.some((o) => o.product.id === sku)) continue;
+
+      const product = productById(sku);
+      if (product) {
+        const mensaje = await generatePitch(product, customer, "reposicion", aiModel);
+        offers.push({ product, motivo: "reposicion", mensaje });
+      }
+    }
+  }
+
+  // D. CROSS-SELL GENÉRICO: Back-up por si sigue habiendo huecos
+  if (offers.length < 3 && favoriteProduct) {
+    const sameFamilyProducts = products.filter(
+      (p) => p.familia === favoriteProduct.familia && p.id !== favoriteProduct.id
+    );
+
+    for (const prod of sameFamilyProducts) {
+      if (offers.length >= 3) break;
+      if (offers.some((o) => o.product.id === prod.id)) continue;
+
+      const mensaje = await generatePitch(prod, customer, "cross-sell", aiModel);
+      offers.push({ product: prod, motivo: "cross-sell", mensaje });
+    }
+  }
+
+  return offers.slice(0, 3);
+}
+
+/**
+ * Helper para calcular el producto con mayor volumen de cajas compradas
+ */
+function getMostPurchasedProduct(customer: Customer) {
   const skuCounts: Record<string, number> = {};
+
   for (const purchase of customer.historial) {
     skuCounts[purchase.sku] = (skuCounts[purchase.sku] || 0) + purchase.cajas;
   }
 
-  console.log(skuCounts);
-
-  let mostPurchasedSku: string | undefined;
+  let mostPurchasedSku: string | null = null;
   let maxCajas = 0;
+
   for (const sku in skuCounts) {
     if (skuCounts[sku] > maxCajas) {
       maxCajas = skuCounts[sku];
@@ -94,62 +165,5 @@ export async function recommend(customer: Customer): Promise<Offer[]> {
     }
   }
 
-
-  if (mostPurchasedSku) {
-    const mostPurchasedProduct = productById(mostPurchasedSku);
-
-    if (mostPurchasedProduct) {
-      const purchasedSkus = new Set(customer.historial.map(p => p.sku));
-
-
-
-      if (mostPurchasedProduct.complementos) {
-        for (const compFamilia of mostPurchasedProduct.complementos) {
-          let complementProduct = products.find(
-            p => p.familia === compFamilia && !purchasedSkus.has(p.id)
-          );
-
-          if (!complementProduct) {
-            complementProduct = products.find(p => p.familia === compFamilia);
-          }
-
-          if (complementProduct) {
-
-            const mensaje = await aiModel.generatePitch(complementProduct, customer, "cross-sell");
-
-            offers.push({
-              product: complementProduct,
-              motivo: "cross-sell",
-              mensaje,
-            });
-          }
-        }
-      }
-
-      if (offers.length < 3) {
-        const mismaFamiliaProducts = products.filter(
-          p => p.familia === mostPurchasedProduct.familia && p.id !== mostPurchasedProduct.id
-        );
-
-        for (const prodFamilia of mismaFamiliaProducts) {
-          if (offers.length >= 3) break;
-
-          const yaOfertado = offers.some(o => o.product.id === prodFamilia.id);
-
-
-
-          if (!yaOfertado) {
-            const mensaje = await aiModel.generatePitch(prodFamilia, customer, "entrada");
-            offers.push({
-              product: prodFamilia,
-              motivo: "cross-sell",
-              mensaje,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  return offers;
+  return mostPurchasedSku ? productById(mostPurchasedSku) : null;
 }

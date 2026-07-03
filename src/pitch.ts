@@ -19,6 +19,6 @@ export function generatePitch(
   customer: Customer,
   motivo: string,
   aiModel: ModelGemma
-): Promise<String> {
+): Promise<string> {
   return aiModel.generatePitch(product, customer, motivo);
 }
